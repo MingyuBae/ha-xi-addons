@@ -397,6 +397,9 @@ def ezville_loop(config):
     
     # EW11 전달 패킷 중 처리 후 남은 짜투리 패킷 저장
     RESIDUE = ''
+
+    # ACK 패킷 수신 시각 저장 (명령 성공 판정용, 상태 발행에는 사용하지 않음)
+    LAST_ACK = {}
     
     # 강제 주기적 업데이트 설정 - 매 force_update_period 마다 force_update_duration초간 HA 업데이트 실시
     FORCE_UPDATE = False
@@ -524,7 +527,8 @@ def ezville_loop(config):
         nonlocal DISCOVERY_LIST
         nonlocal RESIDUE
         nonlocal MSG_CACHE
-        nonlocal DEVICE_STATE       
+        nonlocal DEVICE_STATE
+        nonlocal LAST_ACK
         
         raw_data = RESIDUE + raw_data
         
@@ -568,11 +572,22 @@ def ezville_loop(config):
                         elif packet[2:4] in ACK_HEADER and packet[6:8] in ACK_HEADER[packet[2:4]][1]:
                             ACK_PACKET = True
                         
+                        # ACK는 명령 성공 판정에만 사용하고, 상태 발행은 아래 분기에서
+                        # 상태 패킷(81) 기준으로만 수행한다. 조명 ACK(C1)는 데이터
+                        # 형식이 상태 패킷과 달라 그대로 파싱하면 엉뚱한 조명 상태가
+                        # 발행된다 (예: F70E11C10500010020909D2A).
+                        if ACK_PACKET:
+                            LAST_ACK[packet[0:8]] = time.time()
+                            # 서브ID 표기가 명령과 다를 수 있어 기기+명령 단위로도 기록
+                            LAST_ACK[packet[0:4] + packet[6:8]] = time.time()
+
                         if STATE_PACKET or ACK_PACKET:
                             # MSG_CACHE에 없는 새로운 패킷이거나 FORCE_UPDATE 실행된 경우만 실행
                             if MSG_CACHE.get(packet[0:10]) != packet[10:] or FORCE_UPDATE:
-                                name = STATE_HEADER[packet[2:4]][0]                            
-                                if name == 'light':
+                                name = STATE_HEADER[packet[2:4]][0]
+                                # 조명은 ACK(C1) 형식이 상태 패킷(81)과 다르므로
+                                # 상태 패킷일 때만 상태를 발행한다.
+                                if name == 'light' and STATE_PACKET:
                                     # ROOM ID
                                     rid = int(packet[5], 16)
                                     # ROOM의 light 갯수 + 1
@@ -697,7 +712,9 @@ def ezville_loop(config):
                                         
                                     #     await update_state(name, 'power', rid, id, onoff)
                                             
-                                elif name == 'gasvalve':
+                                # 가스밸브도 ACK(C1)를 상태로 오독하지 않도록
+                                # 상태 패킷(81)일 때만 상태를 발행한다.
+                                elif name == 'gasvalve' and STATE_PACKET:
                                     # Gas Value는 하나라서 강제 설정
                                     rid = 1
                                     # Gas Value는 하나라서 강제 설정
@@ -1038,6 +1055,7 @@ def ezville_loop(config):
     # HA에서 전달된 명령을 EW11 패킷으로 전송
     async def send_to_ew11(send_data):
         try:
+            send_start = time.time()
             for i in range(CMD_RETRY_COUNT):
                 if ew11_log:
                     log('[SIGNAL] 신호 전송: {}'.format(send_data))
@@ -1070,6 +1088,14 @@ def ezville_loop(config):
                         await asyncio.sleep(CMD_INTERVAL)
                 
                 if send_data['statcmd'][1] == DEVICE_STATE.get(send_data['statcmd'][0]):
+                    return
+
+                # 상태 패킷으로 아직 반영되지 않았더라도, 명령 전송 후 ACK가
+                # 수신됐으면 성공으로 판정한다 (조명 ACK는 상태 발행에 쓰지 않음).
+                recvcmd = send_data.get('recvcmd')
+                if isinstance(recvcmd, list):
+                    recvcmd = recvcmd[0] if recvcmd else None
+                if recvcmd and recvcmd != 'NULL' and max(LAST_ACK.get(recvcmd[0:8], 0), LAST_ACK.get(recvcmd[0:4] + recvcmd[6:8], 0)) >= send_start:
                     return
 
             if ew11_log:
